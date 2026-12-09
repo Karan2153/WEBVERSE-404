@@ -366,6 +366,21 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
 </section>
 
 <section class="grid g3 mt">
+  <div class="card kpi"><div class="lab"><span>💧</span>Water stability</div>
+    <div class="val" style="font-size:22px">{{ stability.water.label }}</div>
+    <div class="foot">{{ stability.water.detail }}</div>
+    <span class="badge b-{{ stability.water.tone }}">{{ stability.water.warning }}</span></div>
+  <div class="card kpi"><div class="lab"><span>⚡</span>Energy stability</div>
+    <div class="val" style="font-size:22px">{{ stability.electricity.label }}</div>
+    <div class="foot">{{ stability.electricity.detail }}</div>
+    <span class="badge b-{{ stability.electricity.tone }}">{{ stability.electricity.warning }}</span></div>
+  <div class="card kpi"><div class="lab"><span>🌱</span>Overall sustainability</div>
+    <div class="val" style="font-size:22px">{{ stability.overall }}</div>
+    <div class="foot">Based on water and energy target status.</div>
+    <span class="badge b-{{ stability.overall_tone }}">Live resource assessment</span></div>
+</section>
+
+<section class="grid g3 mt">
   <div class="card kpi"><div class="lab"><span>👤</span>Water per person</div><div class="val">{{ person.water }} <small>L/day</small></div><div class="foot">{{ size }} people · benchmark {{ limits.water }} L/person/day · +{{ rules.efficient_month }} pts when within limit</div></div>
   <div class="card kpi"><div class="lab"><span>👤</span>Electricity per person</div><div class="val">{{ person.electricity }} <small>kWh/day</small></div><div class="foot">benchmark {{ limits.electricity }} kWh/person/day · +{{ rules.efficient_month }} pts when within limit</div></div>
   <div class="card kpi"><div class="lab"><span>☀️</span>Solar recommendation</div>
@@ -426,14 +441,28 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
 {% endfor %}
 
 <div class="card mt">
-  <h2>Your recent entries</h2><div class="sub">Latest 10 logged values</div>
+  <h2>Consumption records &amp; corrections</h2>
+  <div class="sub">Edit an existing entry if a meter reading was incorrect. Resource totals, stability and points recalculate automatically.</div>
   <div class="table-wrap"><table>
-    <thead><tr><th>Date</th><th>Resource</th><th>Amount</th></tr></thead>
+    <thead><tr><th>Date</th><th>Resource</th><th>Current amount</th><th>Correction status</th><th>Correct value</th></tr></thead>
     <tbody>
     {% for r in recent %}
-    <tr><td>{{ r.day }}</td><td>{{ '💧 Water' if r.rtype == 'water' else '⚡ Electricity' }}</td><td>{{ '{:,.1f}'.format(r.value) }} {{ 'L' if r.rtype == 'water' else 'kWh' }}</td></tr>
+    <tr>
+      <td>{{ r.day }}</td>
+      <td>{{ '💧 Water' if r.rtype == 'water' else '⚡ Electricity' }}</td>
+      <td>{{ '{:,.1f}'.format(r.value) }} {{ 'L' if r.rtype == 'water' else 'kWh' }}</td>
+      <td>{% if r.corrected_at %}<span class="badge b-warn">Corrected</span><br><span class="small muted">{{ r.corrected_at }}</span>{% else %}<span class="muted small">Original record</span>{% endif %}</td>
+      <td>
+        <form method="post" action="{{ url_for('resources_correct', rid=r.id) }}" class="status-form">
+          <input type="number" name="value" min="0.01" max="{{ max_daily[r.rtype] }}" step="0.01" value="{{ r.value }}" required style="width:105px">
+          <input type="text" name="note" maxlength="160" placeholder="Reason (optional)" aria-label="Correction reason" style="width:150px">
+          <button class="btn btn-sm" type="submit">Correct</button>
+        </form>
+        {% if r.corrected_at and r.original_value is not none %}<span class="small muted">Previous: {{ '%.1f'|format(r.original_value) }} {{ 'L' if r.rtype == 'water' else 'kWh' }}{% if r.correction_note %} · {{ r.correction_note }}{% endif %}</span>{% endif %}
+      </td>
+    </tr>
     {% else %}
-    <tr><td colspan="3" class="empty">No entries yet.</td></tr>
+    <tr><td colspan="5" class="empty">No entries yet.</td></tr>
     {% endfor %}
     </tbody></table></div>
 </div>
@@ -521,6 +550,7 @@ const COL = {water:'#0ea5e9', electricity:'#f59e0b'};
         <li><span>Report waste</span><b>+{{ rules.report_waste }}</b></li>
         <li><span>Report resolved by staff</span><b>+{{ rules.waste_resolved }}</b></li>
         <li><span>Log daily water / electricity</span><b>+{{ rules.log_usage }}</b></li>
+        <li><span>Resource discipline (daily use within target)</span><b>+5 / day</b></li>
         <li><span>Set a monthly saving target</span><b>+{{ rules.set_target }}</b></li>
         <li><span>Join a challenge</span><b>+{{ rules.join_challenge }}</b></li>
         <li><span>Challenge activity (once per day)</span><b>+6 to +15</b></li>
@@ -1452,6 +1482,15 @@ def init_db():
     db = sqlite3.connect(DB_PATH)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    # Safe, additive migration for editable consumption records.
+    consumption_cols = {row[1] for row in db.execute("PRAGMA table_info(consumption)")}
+    for col, declaration in (
+        ("original_value", "REAL"),
+        ("corrected_at", "TEXT"),
+        ("correction_note", "TEXT"),
+    ):
+        if col not in consumption_cols:
+            db.execute(f"ALTER TABLE consumption ADD COLUMN {col} {declaration}")
     if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         seed(db)
         db.commit()
@@ -1841,6 +1880,83 @@ def waste_status(rid):
     return redirect(url_for("waste"))
 
 
+def resource_stability(data):
+    """Simple target-based indicators; recalculated from current consumption totals."""
+    result = {}
+    for rtype in ("water", "electricity"):
+        d = data[rtype]
+        if not d["target"]:
+            result[rtype] = {"label": "No target", "detail": "Set a monthly target to assess stability.",
+                             "tone": "muted", "warning": "Target needed"}
+        else:
+            result[rtype] = {
+                "label": "Stable" if d["tone"] == "good" else ("Watch" if d["tone"] == "warn" else "At risk"),
+                "detail": f"{d['pct_used']:.1f}% of monthly target used; projected {d['projected']:,.1f} {d['unit']}.",
+                "tone": d["tone"],
+                "warning": "Within target pace" if d["tone"] == "good" else
+                           ("Usage slightly exceeds target pace" if d["tone"] == "warn" else "Usage exceeds target pace")
+            }
+    tones = [result["water"]["tone"], result["electricity"]["tone"]]
+    if "bad" in tones:
+        overall, overall_tone = "Needs attention", "bad"
+    elif "warn" in tones:
+        overall, overall_tone = "Moderate", "warn"
+    elif all(t == "good" for t in tones):
+        overall, overall_tone = "Good", "good"
+    else:
+        overall, overall_tone = "Not assessed", "muted"
+    result["overall"], result["overall_tone"] = overall, overall_tone
+    return result
+
+
+def sync_resource_challenge_points(db, uid, rtype, day_text):
+    """Fair rule: +5 resource-discipline points when that day's use is within daily target; otherwise 0."""
+    row = db.execute("SELECT value FROM consumption WHERE user_id=? AND rtype=? AND day=?",
+                     (uid, rtype, day_text)).fetchone()
+    target = db.execute("SELECT monthly_target FROM targets WHERE user_id=? AND rtype=?",
+                        (uid, rtype)).fetchone()
+    ref = f"resource-challenge:{rtype}:{day_text}"
+    if not row or not target:
+        db.execute("DELETE FROM points_log WHERE user_id=? AND ref=?", (uid, ref))
+        return
+    year, month = map(int, day_text[:7].split("-"))
+    days = calendar.monthrange(year, month)[1]
+    eligible = float(row["value"]) <= float(target["monthly_target"]) / days
+    points = 5 if eligible else 0
+    existing = db.execute("SELECT id FROM points_log WHERE user_id=? AND ref=?", (uid, ref)).fetchone()
+    reason = (f"Resource discipline challenge: {rtype} within daily target" if eligible else
+              f"Resource discipline challenge: {rtype} above daily target (recalculated)")
+    if existing:
+        db.execute("UPDATE points_log SET points=?, reason=? WHERE id=?", (points, reason, existing["id"]))
+    else:
+        db.execute("INSERT INTO points_log(user_id,points,reason,ref,created_at) VALUES(?,?,?,?,?)",
+                   (uid, points, reason, ref, now_str()))
+
+
+def sync_efficiency_points(db, uid, rtype, day_text):
+    """Re-evaluate the 15-point monthly efficiency bonus after a correction."""
+    year, month = map(int, day_text[:7].split("-"))
+    first = date(year, month, 1).isoformat()
+    next_month = (date(year + (month == 12), 1 if month == 12 else month + 1, 1)).isoformat()
+    stats = db.execute(
+        "SELECT AVG(value) avg_value, COUNT(*) n FROM consumption WHERE user_id=? AND rtype=? AND day>=? AND day<?",
+        (uid, rtype, first, next_month)).fetchone()
+    household = db.execute("SELECT household_size FROM users WHERE id=?", (uid,)).fetchone()
+    ref = f"eff:{rtype}:{year:04d}-{month:02d}"
+    eligible = stats["n"] >= 7 and stats["avg_value"] / max(1, household["household_size"] or 1) <= PER_PERSON_LIMIT[rtype]
+    existing = db.execute("SELECT id FROM points_log WHERE user_id=? AND ref=?", (uid, ref)).fetchone()
+    if eligible:
+        if existing:
+            db.execute("UPDATE points_log SET points=?, reason=? WHERE id=?",
+                       (POINT_RULES["efficient_month"], f"Per-person {rtype} use within limit (recalculated)", existing["id"]))
+        else:
+            award(db, uid, POINT_RULES["efficient_month"], f"Per-person {rtype} use within limit",
+                  ref=ref, when=f"{year:04d}-{month:02d}-28 12:00")
+    elif existing:
+        db.execute("UPDATE points_log SET points=0, reason=? WHERE id=?",
+                   (f"Per-person {rtype} efficiency bonus removed after correction", existing["id"]))
+
+
 # ----------------------------------------------------------------------------
 # Routes: resources
 # ----------------------------------------------------------------------------
@@ -1850,6 +1966,7 @@ def resources():
     uid = current_user()["id"]
     data = {"water": resource_view(uid, "water"), "electricity": resource_view(uid, "electricity")}
     recent = q("SELECT * FROM consumption WHERE user_id=? ORDER BY day DESC, rtype LIMIT 10", (uid,))
+    stability = resource_stability(data)
     cu = current_user()
     size = max(1, cu["household_size"] or 1)
     person = {rt: round(data[rt]["avg_daily"] / size, 1) for rt in data}
@@ -1859,7 +1976,7 @@ def resources():
     return render_template("resources.html", data=data, recent=recent, today_iso=date.today().isoformat(),
                            min_iso=(date.today() - timedelta(days=60)).isoformat(),
                            tab=request.args.get("tab", "water"), person=person, size=size,
-                           limits=PER_PERSON_LIMIT, solar=solar, solar_kw=solar_kw, notes=SUBSIDY_NOTES)
+                           limits=PER_PERSON_LIMIT, solar=solar, solar_kw=solar_kw, notes=SUBSIDY_NOTES, stability=stability, max_daily=MAX_DAILY)
 
 
 @app.post("/resources/add")
@@ -1891,9 +2008,45 @@ def resources_add():
         db.execute("INSERT INTO consumption(user_id,rtype,day,value) VALUES(?,?,?,?)", (uid, rtype, d.isoformat(), value))
         award(db, uid, POINT_RULES["log_usage"], f"Logged {rtype} usage", ref=f"usage:{rtype}:{d.isoformat()}")
         flash(f"Saved {value:g} {UNITS[rtype]} of {rtype} for {d.strftime('%d %b')}. +{POINT_RULES['log_usage']} point.", "success")
-    award_efficiency(db, uid, rtype)
+    sync_resource_challenge_points(db, uid, rtype, d.isoformat())
+    sync_efficiency_points(db, uid, rtype, d.isoformat())
     db.commit()
     return redirect(url_for("resources", tab=tab))
+
+
+@app.post("/resources/<int:rid>/correct")
+@roles_required("resident")
+def resources_correct(rid):
+    uid = current_user()["id"]
+    db = get_db()
+    record = db.execute("SELECT * FROM consumption WHERE id=? AND user_id=?", (rid, uid)).fetchone()
+    if not record:
+        abort(404)
+    try:
+        value = float(request.form.get("value", ""))
+    except (TypeError, ValueError):
+        flash("Enter a valid corrected amount.", "error")
+        return redirect(url_for("resources"))
+    rtype, day_text = record["rtype"], record["day"]
+    if value <= 0 or value > MAX_DAILY[rtype]:
+        flash("Corrected amount must be a realistic positive value.", "error")
+        return redirect(url_for("resources", tab=rtype))
+    if abs(value - float(record["value"])) < 0.000001:
+        flash("The corrected amount is unchanged; no update was needed.", "info")
+        return redirect(url_for("resources", tab=rtype))
+    note = request.form.get("note", "").strip()[:160]
+    old_value = float(record["value"])
+    original_value = record["original_value"] if record["original_value"] is not None else old_value
+    db.execute("""UPDATE consumption
+                  SET original_value=?, value=?, corrected_at=?, correction_note=?
+                  WHERE id=? AND user_id=?""",
+               (original_value, value, now_str(), note, rid, uid))
+    sync_resource_challenge_points(db, uid, rtype, day_text)
+    sync_efficiency_points(db, uid, rtype, day_text)
+    db.commit()
+    flash(f"Record corrected: {old_value:g} → {value:g} {UNITS[rtype]}. Totals, target progress, challenge points and rankings have been recalculated.",
+          "success")
+    return redirect(url_for("resources", tab=rtype))
 
 
 @app.post("/resources/target")
@@ -1920,6 +2073,11 @@ def resources_target():
         if award(db, uid, POINT_RULES["set_target"], f"Set {rtype} saving target", ref=f"target:{rtype}:{month}"):
             earned += POINT_RULES["set_target"]
         saved.append(rtype)
+        year_month = date.today().strftime("%Y-%m")
+        usage_days = db.execute("SELECT day FROM consumption WHERE user_id=? AND rtype=? AND substr(day,1,7)=?",
+                                (uid, rtype, year_month)).fetchall()
+        for usage_day in usage_days:
+            sync_resource_challenge_points(db, uid, rtype, usage_day["day"])
     db.commit()
     if not saved:
         flash("Enter at least one target value.", "error")
