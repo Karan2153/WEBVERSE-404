@@ -9,7 +9,10 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timedelta
 
+from functools import wraps
+
 from jinja2 import DictLoader
+from werkzeug.security import check_password_hash, generate_password_hash
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
                    request, session, url_for)
 
@@ -33,13 +36,6 @@ TEMPLATES = {
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body>
-{% set nav = [
-  ('dashboard', 'Dashboard', '📊'),
-  ('waste', 'Waste Management', '🗑️'),
-  ('resources', 'Resource Tracker', '⚡'),
-  ('challenges', 'Challenges', '🏆'),
-  ('leaderboard_page', 'Leaderboard', '🥇'),
-  ('profile', 'Profile & Settings', '👤')] %}
 <div class="layout">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
@@ -53,14 +49,7 @@ TEMPLATES = {
       {% endfor %}
     </nav>
     <div class="side-foot">
-      <form method="post" action="{{ url_for('switch_user') }}">
-        <label for="uid">Demo: switch user / role</label>
-        <select name="uid" id="uid" onchange="this.form.submit()">
-          {% for u in all_users %}
-          <option value="{{ u.id }}" {{ 'selected' if u.id == cu.id }}>{{ u.name }} — {{ 'Collection Staff' if u.role == 'staff' else 'Resident' }}</option>
-          {% endfor %}
-        </select>
-      </form>
+      <form method="post" action="{{ url_for('logout') }}"><button class="btn btn-block btn-ghost" type="submit">🚪 Log out</button></form>
     </div>
   </aside>
 
@@ -75,7 +64,7 @@ TEMPLATES = {
         <span class="pts-chip">⭐ {{ cu_pts }} pts</span>
         <a class="user-chip" href="{{ url_for('profile') }}">
           <span class="avatar" style="background:{{ cu.color }}">{{ cu.name|initials }}</span>
-          <div><b>{{ cu.name }}</b><small>{{ 'Collection Staff' if staff else 'Resident' }}</small></div>
+          <div><b>{{ cu.name }}</b><small>{{ role_label }}</small></div>
         </a>
       </div>
     </header>
@@ -129,12 +118,16 @@ TEMPLATES = {
   </div>
 </section>
 
-<section class="journey mt">
+{% if water_alert and water_alert.tone in ('warn', 'bad') %}
+<div class="card mt" style="border-left:5px solid var(--{{ 'red' if water_alert.tone == 'bad' else 'amber' }})"><b>💧 Water demand alert{% if water_alert.summer %} (summer ahead){% endif %}</b><div class="small muted">{{ water_alert.msg }}</div></div>
+{% endif %}
+
+{% if role == 'resident' %}<section class="journey mt">
   <a class="step" href="{{ url_for('waste') }}"><span class="n">🗑️</span><div><b>1. Report</b><small>{{ counts.Pending }} open reports</small></div></a>
   <a class="step" href="{{ url_for('resources') }}"><span class="n">💧</span><div><b>2. Track</b><small>Water &amp; electricity</small></div></a>
   <a class="step" href="{{ url_for('challenges') }}"><span class="n">🏆</span><div><b>3. Participate</b><small>{{ stats.participants }} members joined</small></div></a>
   <a class="step" href="{{ url_for('leaderboard_page') }}"><span class="n">📈</span><div><b>4. Progress</b><small>{{ stats.total_points }} community pts</small></div></a>
-</section>
+</section>{% endif %}
 
 <section class="grid g4 mt">
   <div class="card kpi">
@@ -254,7 +247,8 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
   <div class="card kpi"><div class="lab"><span>🟢</span>Completed</div><div class="val">{{ counts.Completed }}</div><div class="foot">Cleaned and closed</div></div>
 </section>
 
-<section class="grid g-form mt">
+<section class="grid {{ 'g-form' if role == 'resident' }} mt">
+  {% if role == 'resident' %}
   <div class="card">
     <h2>Report garbage accumulation</h2>
     <div class="sub">Earn +{{ rules.report_waste }} points for every report, +{{ rules.waste_resolved }} more when it is resolved.</div>
@@ -284,6 +278,7 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
     </form>
   </div>
 
+  {% endif %}
   <div class="card">
     <div class="card-head">
       <div>
@@ -312,7 +307,8 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
               <br><span class="small muted">{{ r.created_at|fmt_dt }}</span></td>
           <td>{{ r.uname }}<br><span class="small muted">{{ r.uflat }}</span></td>
           <td><span class="badge b-{{ r.status|lower }}">{{ r.status }}</span>
-              {% if r.sname %}<br><span class="small muted">by {{ r.sname }}</span>{% endif %}</td>
+              {% if r.sname %}<br><span class="small muted">by {{ r.sname }}</span>{% endif %}
+              {% set al = age_alert(r.created_at, r.status) %}{% if al %}<br><span class="badge b-{{ al.tone }}">⏰ {{ al.label }} · {{ al.hours }}h</span>{% endif %}</td>
           {% if staff %}
           <td>
             <form method="post" action="{{ url_for('waste_status', rid=r.id) }}" class="status-form">
@@ -367,6 +363,14 @@ new Chart(document.getElementById('statusChart'), {type:'bar',
       <button class="btn btn-block" type="submit">Save targets</button>
     </form>
   </div>
+</section>
+
+<section class="grid g3 mt">
+  <div class="card kpi"><div class="lab"><span>👤</span>Water per person</div><div class="val">{{ person.water }} <small>L/day</small></div><div class="foot">{{ size }} people · benchmark {{ limits.water }} L/person/day · +{{ rules.efficient_month }} pts when within limit</div></div>
+  <div class="card kpi"><div class="lab"><span>👤</span>Electricity per person</div><div class="val">{{ person.electricity }} <small>kWh/day</small></div><div class="foot">benchmark {{ limits.electricity }} kWh/person/day · +{{ rules.efficient_month }} pts when within limit</div></div>
+  <div class="card kpi"><div class="lab"><span>☀️</span>Solar recommendation</div>
+    {% if solar %}<div class="foot"><b>Your projected use is high.</b> A ~{{ solar_kw }} kW rooftop system could cover much of it. {{ notes[0] }}</div>
+    {% else %}<div class="foot">No solar recommendation right now.</div>{% endif %}</div>
 </section>
 
 <div class="pills mt">
@@ -571,6 +575,9 @@ const COL = {water:'#0ea5e9', electricity:'#f59e0b'};
 </section>
 {% endif %}
 
+<div class="card mt"><div class="card-head"><div><h2>🎁 Month-end prizes</h2><div class="sub" style="margin:0">{{ days_left }} days left this month. Top 3 by points earned this month win.</div></div></div>
+  {% for m in monthly %}<div class="legend-row"><span>{% if loop.index <= 3 %}{{ prizes[loop.index0] }}{% else %}#{{ loop.index }}{% endif %} · {{ m.name }}</span><b>{{ m.pts }} pts this month</b></div>{% endfor %}</div>
+
 <section class="grid g-side mt">
   <div class="card">
     <h2>Rankings</h2><div class="sub">Points from reports, resource tracking and challenges</div>
@@ -618,7 +625,7 @@ new Chart(document.getElementById('ptsChart'), {type:'bar',
       <span class="avatar lg" style="background:{{ cu.color }};margin:0 auto 12px">{{ cu.name|initials }}</span>
       <h2 style="font-size:19px">{{ cu.name }}</h2>
       <div class="muted small">{{ cu.flat }}</div>
-      <div style="margin:10px 0"><span class="badge b-{{ cu.role }}">{{ 'Collection Staff' if staff else 'Resident' }}</span></div>
+      <div style="margin:10px 0"><span class="badge b-{{ cu.role }}">{{ role_label }}</span></div>
       <div class="grid g2 mt" style="gap:10px">
         <div><div class="muted small">Points</div><b style="font-size:22px;color:var(--g700)">{{ me.pts }}</b></div>
         <div><div class="muted small">Rank</div><b style="font-size:22px">#{{ me.rank }} <small class="muted">/ {{ members }}</small></b></div>
@@ -635,13 +642,26 @@ new Chart(document.getElementById('ptsChart'), {type:'bar',
         <li><span>Report waste &amp; upload photos</span><b>Everyone</b></li>
         <li><span>Track usage &amp; set targets</span><b>Everyone</b></li>
         <li><span>Join challenges &amp; earn points</span><b>Everyone</b></li>
-        <li><span>Update waste status</span><b>Staff only</b></li>
+        <li><span>Update waste status</span><b>Garbage Supervisor</b></li>
+        <li><span>Resolve concerns, see insights</span><b>Higher Authority</b></li>
       </ul>
-      <div class="small muted" style="margin-top:10px">Use “Switch user / role” in the sidebar to demo both roles.</div>
+      <div class="small muted" style="margin-top:10px">Log out and pick another role on the start page to see each view.</div>
     </div>
   </div>
 
   <div style="display:flex;flex-direction:column;gap:18px">
+    {% if role == 'resident' %}
+    <div class="card">
+      <h2>Go green</h2><div class="sub">Register what you have installed and earn bonus points.</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <form method="post" action="{{ url_for('register_green') }}"><input type="hidden" name="item" value="rwh">
+          <button class="btn btn-sm" type="submit" {{ 'disabled' if cu.has_rwh }}>🌧️ {{ 'Rainwater harvesting registered' if cu.has_rwh else 'I have rainwater harvesting (+' ~ rules.rainwater ~ ' pts)' }}</button></form>
+        <form method="post" action="{{ url_for('register_green') }}"><input type="hidden" name="item" value="solar">
+          <button class="btn btn-sm" type="submit" {{ 'disabled' if cu.has_solar }}>☀️ {{ 'Solar registered' if cu.has_solar else 'I have rooftop solar (+' ~ rules.solar ~ ' pts)' }}</button></form>
+      </div>
+      {% for n in notes %}<p class="small muted" style="margin-top:10px">💡 {{ n }}</p>{% endfor %}
+    </div>
+    {% endif %}
     <div class="card">
       <h2>Account details</h2><div class="sub">Update your basic information</div>
       <form method="post" action="{{ url_for('profile') }}">
@@ -650,6 +670,7 @@ new Chart(document.getElementById('ptsChart'), {type:'bar',
           <div class="field"><label for="email">Email</label><input type="email" id="email" name="email" value="{{ cu.email or '' }}"></div>
           <div class="field"><label for="flat">Flat / Unit</label><input type="text" id="flat" name="flat" value="{{ cu.flat or '' }}" maxlength="30"></div>
         </div>
+        <div class="field"><label for="household_size">People in household</label><input type="number" id="household_size" name="household_size" min="1" max="20" value="{{ cu.household_size or 1 }}"></div>
         <button class="btn" type="submit">Save changes</button>
       </form>
     </div>
@@ -670,6 +691,144 @@ new Chart(document.getElementById('ptsChart'), {type:'bar',
 {% endblock %}
 ''',
 }
+
+NEW_TEMPLATES = {
+    'welcome.html': r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EcoTrack · Choose your role</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<style>
+.gate{min-height:100vh;display:grid;place-items:center;padding:24px;background:linear-gradient(160deg,var(--g950),var(--g800))}
+.gate-box{max-width:920px;width:100%;text-align:center;color:#fff}
+.gate-box h1{font-size:36px;margin:8px 0}.gate-box p{opacity:.85;margin-bottom:28px}
+.roles{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.role{background:#fff;color:var(--text);border-radius:18px;padding:28px 20px;display:block;transition:.2s}
+.role:hover{transform:translateY(-6px)}.role .big{font-size:46px}.role h2{margin:10px 0 6px}.role small{color:var(--muted)}
+@media(max-width:700px){.roles{grid-template-columns:1fr}}
+</style></head><body>
+<div class="gate"><div class="gate-box">
+  <div style="font-size:50px">🌍</div><h1>EcoTrack</h1>
+  <p>Smart Community Sustainability Platform. Choose how you want to continue.</p>
+  <div class="roles">
+    <a class="role" href="{{ url_for('login', role='resident') }}"><div class="big">🏠</div><h2>Citizen</h2><small>Report issues, track usage, join challenges</small></a>
+    <a class="role" href="{{ url_for('login', role='staff') }}"><div class="big">🚛</div><h2>Garbage Supervisor</h2><small>Update and close collection requests</small></a>
+    <a class="role" href="{{ url_for('login', role='authority') }}"><div class="big">🏛️</div><h2>Higher Authority</h2><small>Monitor, escalate and plan for the community</small></a>
+  </div>
+</div></div></body></html>
+''',
+    'login.html': r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ role_label }} login · EcoTrack</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<style>.gate{min-height:100vh;display:grid;place-items:center;padding:24px;background:linear-gradient(160deg,var(--g950),var(--g800))}.box{max-width:420px;width:100%}</style>
+</head><body>
+<div class="toasts">{% with msgs = get_flashed_messages(with_categories=true) %}{% for cat, m in msgs %}
+  <div class="toast {{ cat }}"><span>⚠️</span><span>{{ m }}</span><button aria-label="Close">×</button></div>{% endfor %}{% endwith %}</div>
+<div class="gate"><div class="box card">
+  <a class="small up" href="{{ url_for('welcome') }}">← Choose a different role</a>
+  <h2 style="font-size:22px;margin:12px 0 4px">{{ 'Create citizen account' if register else role_label ~ ' login' }}</h2>
+  <div class="sub">{{ 'Join Green Valley Society on EcoTrack.' if register else 'Sign in to continue.' }}</div>
+  <form method="post" action="{{ url_for('register') if register else url_for('login', role=role) }}">
+    {% if register %}
+    <div class="field"><label for="name">Full name</label><input type="text" id="name" name="name" required minlength="2"></div>
+    <div class="row2">
+      <div class="field"><label for="flat">Flat / Unit</label><input type="text" id="flat" name="flat"></div>
+      <div class="field"><label for="household_size">People in household</label><input type="number" id="household_size" name="household_size" min="1" max="20" value="3"></div>
+    </div>
+    {% endif %}
+    <div class="field"><label for="email">Email</label><input type="email" id="email" name="email" required></div>
+    <div class="field"><label for="password">Password</label><input type="password" id="password" name="password" required minlength="6" style="width:100%;padding:10px 12px;border:1px solid #d7e0da;border-radius:11px;font:inherit"></div>
+    <button class="btn btn-block" type="submit">{{ 'Create account' if register else 'Log in' }}</button>
+  </form>
+  {% if role == 'resident' %}<div class="small muted" style="margin-top:14px;text-align:center">
+    {% if register %}Already registered? <a class="up" href="{{ url_for('login', role='resident') }}">Log in</a>
+    {% else %}New here? <a class="up" href="{{ url_for('register') }}">Create an account</a>{% endif %}</div>{% endif %}
+  {% if demo_email and not register %}<div class="small muted" style="margin-top:14px;background:var(--g50);padding:10px;border-radius:10px">Demo: <b>{{ demo_email }}</b> / <b>eco123</b></div>{% endif %}
+</div></div>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script></body></html>
+''',
+    'concerns.html': r'''{% extends "base.html" %}
+{% block title %}Concerns{% endblock %}
+{% block heading %}Water &amp; Electricity Concerns{% endblock %}
+{% block content %}
+<section class="grid {{ 'g-form' if role == 'resident' else '' }}">
+  {% if role == 'resident' %}
+  <div class="card">
+    <h2>Raise a concern</h2><div class="sub">Water collection, supply or electricity usage problems. +{{ rules.report_concern }} points.</div>
+    <form method="post" action="{{ url_for('concern_new') }}">
+      <div class="field"><label for="kind">Type *</label>
+        <select name="kind" id="kind" required><option value="">Select…</option>{% for k, label in kinds.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="subject">Subject *</label><input type="text" name="subject" id="subject" required minlength="3" maxlength="100"></div>
+      <div class="field"><label for="description">Details</label><textarea name="description" id="description" maxlength="500"></textarea></div>
+      <button class="btn btn-block" type="submit">Submit concern</button>
+    </form>
+  </div>
+  {% endif %}
+  <div class="card">
+    <h2>{{ 'Your concerns' if role == 'resident' else 'All community concerns' }}</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>#</th><th>Concern</th><th>By</th><th>Status</th>{% if role == 'authority' %}<th>Update</th>{% endif %}</tr></thead>
+      <tbody>
+      {% for r in rows %}
+      <tr><td>{{ r.id }}</td>
+        <td><b>{{ '💧' if r.kind == 'water' else '⚡' }} {{ r.subject }}</b><br><span class="small muted">{{ r.description }}</span><br><span class="small muted">{{ r.created_at|fmt_dt }}</span></td>
+        <td>{{ r.uname }}<br><span class="small muted">{{ r.uflat }}</span></td>
+        <td><span class="badge b-{{ {'Open':'pending','In Progress':'assigned','Resolved':'completed'}[r.status] }}">{{ r.status }}</span>
+          {% set al = age_alert(r.created_at, r.status) %}{% if al %}<br><span class="badge b-{{ al.tone }}">⏰ {{ al.label }} · {{ al.hours }}h</span>{% endif %}</td>
+        {% if role == 'authority' %}<td><form method="post" action="{{ url_for('concern_status', cid=r.id) }}" class="status-form">
+          <select name="status">{% for s in statuses %}<option {{ 'selected' if s == r.status }}>{{ s }}</option>{% endfor %}</select>
+          <button class="btn btn-sm" type="submit">Save</button></form></td>{% endif %}
+      </tr>
+      {% else %}<tr><td colspan="5" class="empty">No concerns yet.</td></tr>{% endfor %}
+      </tbody></table></div>
+  </div>
+</section>
+{% endblock %}
+''',
+    'alerts.html': r'''{% extends "base.html" %}
+{% block title %}Alerts{% endblock %}
+{% block heading %}Overdue Alerts{% if role == 'authority' %} &amp; Insights{% endif %}{% endblock %}
+{% block content %}
+<section class="grid g3">
+  {% for lim, label in [(24, '24h+ · Delayed'), (48, '48h+ · Escalated'), (72, '72h+ · Critical')] %}
+  <div class="card kpi"><div class="lab"><span>⏰</span>{{ label }}</div><div class="val">{{ tiers[lim]|length }}</div><div class="foot">open waste reports</div></div>
+  {% endfor %}
+</section>
+<div class="card mt"><h2>Reports not completed in time</h2><div class="sub">Most critical first</div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>#</th><th>Report</th><th>Reporter</th><th>Status</th><th>Alert</th></tr></thead><tbody>
+    {% for lim in [72, 48, 24] %}{% for r, a in tiers[lim] %}
+    <tr><td>{{ r.id }}</td><td><b>{{ r.category }}</b><br><span class="small">📍 {{ r.location }}</span></td><td>{{ r.uname }}</td>
+      <td><span class="badge b-{{ r.status|lower }}">{{ r.status }}</span>{% if r.sname %}<br><span class="small muted">{{ r.sname }}</span>{% endif %}</td>
+      <td><span class="badge b-{{ a.tone }}">⏰ {{ a.label }} · {{ a.hours }}h</span></td></tr>
+    {% endfor %}{% endfor %}
+    {% if not (tiers[24] or tiers[48] or tiers[72]) %}<tr><td colspan="5" class="empty">Nothing overdue. 🎉</td></tr>{% endif %}
+    </tbody></table></div>
+</div>
+{% if forecast %}
+<section class="grid g2 mt">
+  <div class="card"><h2>💧 Water demand outlook</h2><div class="sub">{{ 'Summer ahead: ' if forecast.summer else '' }}simple projection from this month's pace</div>
+    <div class="legend-row"><span>Projected this month</span><b>{{ '{:,}'.format(forecast.projected) }} L</b></div>
+    <div class="legend-row"><span>Expected next month</span><b>{{ '{:,}'.format(forecast.next_demand) }} L</b></div>
+    <div class="legend-row"><span>Community target</span><b>{{ '{:,}'.format(forecast.target) }} L</b></div>
+    <span class="badge b-{{ forecast.tone }}">{{ forecast.msg }}</span></div>
+  <div class="card"><h2>🌧️ Rainwater harvesting</h2><div class="sub">Households that have registered a system</div>
+    <div style="font-size:28px;font-weight:800">{{ rwh.count }} / {{ rwh.total }}</div>
+    {% for n in notes %}<p class="small muted" style="margin-top:8px">{{ n }}</p>{% endfor %}</div>
+</section>
+<div class="card mt"><h2>☀️ Solar recommendations</h2><div class="sub">High electricity users without solar</div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Household</th><th>kWh / month</th><th>kWh / person / day</th><th>Suggested system</th></tr></thead><tbody>
+    {% for s in solar %}<tr><td>{{ s.name }}<br><span class="small muted">{{ s.flat }}</span></td><td>{{ s.monthly }}</td><td>{{ s.per_person }}</td><td>~{{ s.kw }} kW rooftop</td></tr>
+    {% else %}<tr><td colspan="4" class="empty">No large consumers right now.</td></tr>{% endfor %}
+    </tbody></table></div></div>
+{% endif %}
+{% endblock %}
+''',
+}
+TEMPLATES.update(NEW_TEMPLATES)
 
 CSS_TEXT = r''':root{
   --g950:#052e1f;--g900:#0b3b2a;--g800:#14532d;--g700:#15803d;--g600:#16a34a;--g500:#22c55e;--g100:#dcfce7;--g50:#f0fdf4;
@@ -765,7 +924,7 @@ h1,h2,h3{letter-spacing:-.01em}
 .badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
 .b-pending{background:#fef3c7;color:#92400e}.b-assigned{background:#dbeafe;color:#1e40af}.b-completed{background:var(--g100);color:var(--g800)}
 .b-good{background:var(--g100);color:var(--g800)}.b-warn{background:#fef3c7;color:#92400e}.b-bad{background:#fee2e2;color:#991b1b}.b-muted{background:#f1f5f9;color:#475569}
-.b-staff{background:#e2e8f0;color:#334155}.b-resident{background:var(--g50);color:var(--g700)}
+.b-authority{background:#ccfbf1;color:#0f766e}.b-staff{background:#e2e8f0;color:#334155}.b-resident{background:var(--g50);color:var(--g700)}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--muted)}
 .dot.good{background:var(--g500)}.dot.warn{background:var(--amber)}.dot.bad{background:var(--red)}
 .up{color:var(--g700);font-weight:600}.down{color:var(--red);font-weight:600}
@@ -993,18 +1152,61 @@ POINT_RULES = {
     "log_usage": 1,        # first log of a day for water/electricity
     "set_target": 10,      # set a saving target (once per resource per month)
     "join_challenge": 5,   # join a challenge
+    "report_concern": 5,   # raise a water/electricity concern
+    "efficient_month": 15, # per-person usage within limit this month (once per resource)
+    "rainwater": 30,       # registered a rainwater harvesting system
+    "solar": 40,           # registered a rooftop solar system
     "target_bonus": 25,    # (shown on page) finishing a month under target - informational
 }
 COMMUNITY_GOAL_POINTS = 2500
+
+# ---- Roles, navigation, suggestion settings (all editable) ----------------
+ROLES = {"resident": "Citizen", "staff": "Garbage Supervisor", "authority": "Higher Authority"}
+DEMO_PASSWORD = "eco123"   # demo accounts only - change before real use
+COLORS = ["#16a34a", "#0ea5e9", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#ef4444"]
+NAV = {
+    "resident": [("dashboard", "Dashboard", "📊"), ("waste", "Waste Management", "🗑️"),
+                 ("concerns_page", "Water/Power Concerns", "📢"), ("resources", "Resource Tracker", "⚡"),
+                 ("challenges", "Challenges", "🏆"), ("leaderboard_page", "Leaderboard", "🥇"),
+                 ("profile", "Profile & Settings", "👤")],
+    "staff": [("dashboard", "Dashboard", "📊"), ("waste", "Collection Requests", "🗑️"),
+              ("alerts", "Overdue Alerts", "⏰"), ("leaderboard_page", "Leaderboard", "🥇"),
+              ("profile", "Profile", "👤")],
+    "authority": [("dashboard", "Dashboard", "📊"), ("waste", "Waste Reports", "🗑️"),
+                  ("concerns_page", "Concerns", "📢"), ("alerts", "Alerts & Insights", "⏰"),
+                  ("leaderboard_page", "Leaderboard", "🥇"), ("profile", "Profile", "👤")],
+}
+PUBLIC = {"welcome", "login", "register", "static"}
+CONCERN_KINDS = {"water": "Water collection / supply", "electricity": "Electricity usage"}
+CONCERN_STATUSES = ["Open", "In Progress", "Resolved"]
+
+ALERT_HOURS = [(72, "Critical", "bad"), (48, "Escalated", "warn"), (24, "Delayed", "warn")]
+SOLAR_KWH_MONTH = 300              # households above this get a solar recommendation
+SOLAR_KWH_PER_KW_MONTH = 120       # ~4 kWh per kW per day
+PER_PERSON_LIMIT = {"water": 135, "electricity": 3.0}   # L or kWh per person per day
+SUMMER_MONTHS = {3, 4, 5, 6}
+SUMMER_FACTOR = 1.15               # assumed summer demand rise (plain arithmetic, no ML)
+PRIZES = ["🥇 Home composter kit", "🥈 Tree sapling set", "🥉 Reusable bag set"]
+SUBSIDY_NOTES = [
+    "Rooftop solar: central and state schemes (e.g. PM Surya Ghar) offer subsidies for residential systems. Check current eligibility with your electricity board.",
+    "Rainwater harvesting: many municipal bodies give property-tax rebates or grants. Check with your local civic office.",
+]
 LEVELS = [(0, "Seedling"), (50, "Sprout"), (150, "Sapling"), (300, "Young Tree"), (500, "Forest Guardian")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL, email TEXT,
-  role TEXT NOT NULL CHECK(role IN ('resident','staff')),
+  role TEXT NOT NULL CHECK(role IN ('resident','staff','authority')),
   flat TEXT, color TEXT DEFAULT '#16a34a',
+  password_hash TEXT, household_size INTEGER DEFAULT 3,
+  has_rwh INTEGER DEFAULT 0, has_solar INTEGER DEFAULT 0,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS concerns(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('water','electricity')),
+  subject TEXT NOT NULL, description TEXT,
+  status TEXT NOT NULL DEFAULT 'Open', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS waste_reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL, category TEXT NOT NULL, location TEXT NOT NULL,
@@ -1129,8 +1331,11 @@ def seed(db):
         ("Meera Nair", "meera@greenvalley.in", "resident", "D-110", "#ef4444"),
         ("Suresh Pawar", "suresh@greenvalley.in", "staff", "Staff Qtrs 1", "#334155"),
         ("Kavita More", "kavita@greenvalley.in", "staff", "Staff Qtrs 2", "#475569"),
+        ("Dr. Neha Kapoor", "neha@greenvalley.in", "authority", "Society Office", "#0f766e"),
     ]
-    db.executemany("INSERT INTO users(name,email,role,flat,color) VALUES(?,?,?,?,?)", users)
+    pw = generate_password_hash(DEMO_PASSWORD)
+    db.executemany("INSERT INTO users(name,email,role,flat,color,password_hash,household_size) VALUES(?,?,?,?,?,?,?)",
+                   [u + (pw, rnd.randint(2, 5)) for u in users])
 
     challenges = [
         ("Plastic-Free Week", "Skip single-use plastic: carry a bag, bottle and container for 7 days.",
@@ -1217,9 +1422,33 @@ def seed(db):
                 db.execute("UPDATE user_challenges SET completed_at=? WHERE user_id=? AND challenge_id=?", (done, uid, cid))
                 award(db, uid, c["bonus_points"], f"Completed challenge: {c['title']}", ref=f"complete:{cid}", when=done)
 
+    for uid, kind, subj, desc, status, ago in [
+            (2, "water", "Low pressure in Block A", "No water on 3rd floor 6-9am daily.", "Open", 2),
+            (3, "electricity", "Frequent tripping in Block B", "Common-area MCB trips every evening.", "In Progress", 1),
+            (5, "water", "Tanker delay", "Tanker arrives late twice a week.", "Open", 0)]:
+        created = (datetime.now() - timedelta(days=ago)).strftime("%Y-%m-%d %H:%M")
+        db.execute("INSERT INTO concerns(user_id,kind,subject,description,status,created_at) VALUES(?,?,?,?,?,?)",
+                   (uid, kind, subj, desc, status, created))
+
+
+def _upgrade_old_db():
+    """A database from the older version has no password column: keep it as a backup and start fresh."""
+    if not os.path.exists(DB_PATH):
+        return
+    con = sqlite3.connect(DB_PATH)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(users)")]
+    con.close()
+    if cols and "password_hash" not in cols:
+        backup = DB_PATH + ".old"
+        if os.path.exists(backup):
+            os.remove(backup)
+        os.replace(DB_PATH, backup)
+        print("Old database found - saved as", backup, "and created a fresh one.")
+
 
 def init_db():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    _upgrade_old_db()
     db = sqlite3.connect(DB_PATH)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
@@ -1234,14 +1463,26 @@ def init_db():
 # ----------------------------------------------------------------------------
 def current_user():
     if "cu" not in g:
-        uid = session.get("uid", 1)
-        user = q("SELECT * FROM users WHERE id=?", (uid,), one=True) or q("SELECT * FROM users ORDER BY id LIMIT 1", one=True)
-        g.cu = user
+        uid = session.get("uid")
+        g.cu = q("SELECT * FROM users WHERE id=?", (uid,), one=True) if uid else None
     return g.cu
 
 
 def is_staff():
-    return current_user()["role"] == "staff"
+    cu = current_user()
+    return bool(cu and cu["role"] == "staff")
+
+
+def roles_required(*roles):
+    """Restrict a route to the given roles (403 otherwise)."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            if current_user()["role"] not in roles:
+                abort(403)
+            return fn(*a, **kw)
+        return wrapper
+    return deco
 
 
 def user_points(uid):
@@ -1254,6 +1495,7 @@ def leaderboard():
                  (SELECT COUNT(*) FROM activities a WHERE a.user_id=u.id) acts,
                  (SELECT COUNT(*) FROM waste_reports w WHERE w.user_id=u.id) reports
                  FROM users u LEFT JOIN points_log p ON p.user_id=u.id
+                 WHERE u.role='resident'
                  GROUP BY u.id ORDER BY pts DESC, u.name""")
     out = []
     for i, r in enumerate(rows, start=1):
@@ -1264,16 +1506,103 @@ def leaderboard():
     return out
 
 
+@app.before_request
+def require_login():
+    if request.endpoint in PUBLIC or request.endpoint is None:
+        return None
+    if not current_user():
+        session.clear()
+        return redirect(url_for("welcome"))
+    return None
+
+
 @app.context_processor
 def inject_globals():
     cu = current_user()
+    if not cu:
+        return {"cu": None, "roles": ROLES}
     pts = user_points(cu["id"])
     return {
         "cu": cu, "cu_pts": pts, "cu_level": level_info(pts), "staff": cu["role"] == "staff",
-        "all_users": q("SELECT id,name,role FROM users ORDER BY role DESC, id"),
+        "role": cu["role"], "role_label": ROLES[cu["role"]], "nav": NAV[cu["role"]],
         "today_label": date.today().strftime("%A, %d %B %Y"),
         "rules": POINT_RULES, "endpoint": request.endpoint,
     }
+
+
+def age_alert(created_at, status):
+    """24/48/72-hour escalation for anything not yet completed/resolved."""
+    if status in ("Completed", "Resolved"):
+        return None
+    try:
+        hrs = (datetime.now() - datetime.strptime(created_at[:16], "%Y-%m-%d %H:%M")).total_seconds() / 3600
+    except (ValueError, TypeError):
+        return None
+    for limit, label, tone in ALERT_HOURS:
+        if hrs >= limit:
+            return {"label": label, "tone": tone, "hours": int(hrs), "limit": limit}
+    return None
+
+
+app.jinja_env.globals["age_alert"] = age_alert
+
+
+def award_efficiency(db, uid, rtype):
+    """Per-person points: once a month, if the per-person daily average is within the limit."""
+    u = db.execute("SELECT household_size FROM users WHERE id=?", (uid,)).fetchone()
+    first = date.today().replace(day=1).isoformat()
+    r = db.execute("SELECT AVG(value) a, COUNT(*) n FROM consumption WHERE user_id=? AND rtype=? AND day>=?",
+                   (uid, rtype, first)).fetchone()
+    if r["n"] >= 7 and r["a"] / max(1, u["household_size"] or 1) <= PER_PERSON_LIMIT[rtype]:
+        return award(db, uid, POINT_RULES["efficient_month"], f"Per-person {rtype} use within limit",
+                     ref=f"eff:{rtype}:{date.today():%Y-%m}")
+    return False
+
+
+def monthly_board():
+    first = date.today().replace(day=1).strftime("%Y-%m-%d")
+    return q("""SELECT u.id,u.name,u.color,COALESCE(SUM(p.points),0) pts FROM users u
+                LEFT JOIN points_log p ON p.user_id=u.id AND p.created_at>=?
+                WHERE u.role='resident' GROUP BY u.id ORDER BY pts DESC, u.name LIMIT 5""", (first,))
+
+
+def solar_candidates():
+    since = (date.today() - timedelta(days=30)).isoformat()
+    rows = q("""SELECT u.id,u.name,u.flat,u.household_size,SUM(c.value) kwh,COUNT(*) n FROM users u
+                JOIN consumption c ON c.user_id=u.id AND c.rtype='electricity' AND c.day>=?
+                WHERE u.role='resident' AND u.has_solar=0 GROUP BY u.id""", (since,))
+    out = []
+    for r in rows:
+        monthly = r["kwh"] / r["n"] * 30
+        if monthly >= SOLAR_KWH_MONTH:
+            out.append({"name": r["name"], "flat": r["flat"], "monthly": round(monthly),
+                        "per_person": round(monthly / 30 / max(1, r["household_size"] or 1), 1),
+                        "kw": max(1, round(monthly / SOLAR_KWH_PER_KW_MONTH))})
+    return sorted(out, key=lambda x: -x["monthly"])
+
+
+def water_forecast():
+    """Simple projection (month-to-date pace x summer factor). No sensors or ML."""
+    proj = tgt = 0
+    for u in q("SELECT id FROM users WHERE role='resident'"):
+        v = resource_view(u["id"], "water")
+        proj += v["projected"]
+        tgt += v["target"] or 0
+    nxt = (date.today().replace(day=28) + timedelta(days=4)).month
+    summer = nxt in SUMMER_MONTHS
+    demand = round(proj * (SUMMER_FACTOR if summer else 1.0))
+    if not tgt:
+        tone, msg = "muted", "Residents have not set water targets yet."
+    elif demand > tgt * 1.10:
+        tone = "bad"
+        msg = (f"Next month's demand may exceed the community target by {round((demand / tgt - 1) * 100)}%. "
+               "Plan tanker/storage cover and ask residents to cut use.")
+    elif demand > tgt:
+        tone, msg = "warn", "Next month's demand may slightly exceed the community target. Start conservation reminders."
+    else:
+        tone, msg = "good", "Water demand is expected to stay within the community target."
+    return {"projected": round(proj), "target": round(tgt), "next_demand": demand, "summer": summer,
+            "tone": tone, "msg": msg}
 
 
 @app.template_filter("fmt_dt")
@@ -1292,11 +1621,15 @@ def initials(name):
 
 @app.errorhandler(403)
 def forbidden(_e):
-    return render_template("error.html", code=403, msg="Only collection staff can do that."), 403
+    if not current_user():
+        return redirect(url_for("welcome"))
+    return render_template("error.html", code=403, msg="Your role does not have access to that page."), 403
 
 
 @app.errorhandler(404)
 def not_found(_e):
+    if not current_user():
+        return redirect(url_for("welcome"))
     return render_template("error.html", code=404, msg="Page not found."), 404
 
 
@@ -1392,7 +1725,7 @@ def resource_view(uid, rtype):
 # ----------------------------------------------------------------------------
 # Routes: dashboard
 # ----------------------------------------------------------------------------
-@app.route("/")
+@app.route("/dashboard")
 def dashboard():
     today = date.today()
     counts = {s: 0 for s in WASTE_STATUSES}
@@ -1433,7 +1766,7 @@ def dashboard():
                            cats=[dict(c) for c in cats], recent=recent, trend=trend,
                            pace={"water": community_pace("water"), "electricity": community_pace("electricity")},
                            top5=board[:5], me=me, feed=feed, stats=stats, goal=COMMUNITY_GOAL_POINTS,
-                           members=len(board))
+                           members=len(board), water_alert=water_forecast())
 
 
 # ----------------------------------------------------------------------------
@@ -1452,6 +1785,7 @@ def waste():
 
 
 @app.post("/waste/report")
+@roles_required("resident")
 def waste_report():
     cu = current_user()
     cat = request.form.get("category", "").strip()
@@ -1485,9 +1819,8 @@ def waste_report():
 
 
 @app.post("/waste/<int:rid>/status")
+@roles_required("staff")
 def waste_status(rid):
-    if not is_staff():
-        abort(403)
     status = request.form.get("status")
     if status not in WASTE_STATUSES:
         flash("Invalid status.", "error")
@@ -1512,16 +1845,25 @@ def waste_status(rid):
 # Routes: resources
 # ----------------------------------------------------------------------------
 @app.route("/resources")
+@roles_required("resident")
 def resources():
     uid = current_user()["id"]
     data = {"water": resource_view(uid, "water"), "electricity": resource_view(uid, "electricity")}
     recent = q("SELECT * FROM consumption WHERE user_id=? ORDER BY day DESC, rtype LIMIT 10", (uid,))
+    cu = current_user()
+    size = max(1, cu["household_size"] or 1)
+    person = {rt: round(data[rt]["avg_daily"] / size, 1) for rt in data}
+    proj = data["electricity"]["projected"]
+    solar = (not cu["has_solar"]) and proj >= SOLAR_KWH_MONTH
+    solar_kw = max(1, round(proj / SOLAR_KWH_PER_KW_MONTH))
     return render_template("resources.html", data=data, recent=recent, today_iso=date.today().isoformat(),
                            min_iso=(date.today() - timedelta(days=60)).isoformat(),
-                           tab=request.args.get("tab", "water"))
+                           tab=request.args.get("tab", "water"), person=person, size=size,
+                           limits=PER_PERSON_LIMIT, solar=solar, solar_kw=solar_kw, notes=SUBSIDY_NOTES)
 
 
 @app.post("/resources/add")
+@roles_required("resident")
 def resources_add():
     uid = current_user()["id"]
     rtype = request.form.get("rtype", "")
@@ -1549,11 +1891,13 @@ def resources_add():
         db.execute("INSERT INTO consumption(user_id,rtype,day,value) VALUES(?,?,?,?)", (uid, rtype, d.isoformat(), value))
         award(db, uid, POINT_RULES["log_usage"], f"Logged {rtype} usage", ref=f"usage:{rtype}:{d.isoformat()}")
         flash(f"Saved {value:g} {UNITS[rtype]} of {rtype} for {d.strftime('%d %b')}. +{POINT_RULES['log_usage']} point.", "success")
+    award_efficiency(db, uid, rtype)
     db.commit()
     return redirect(url_for("resources", tab=tab))
 
 
 @app.post("/resources/target")
+@roles_required("resident")
 def resources_target():
     uid = current_user()["id"]
     db = get_db()
@@ -1613,6 +1957,7 @@ def challenges_for(uid):
 
 
 @app.route("/challenges")
+@roles_required("resident")
 def challenges():
     uid = current_user()["id"]
     items = challenges_for(uid)
@@ -1624,6 +1969,7 @@ def challenges():
 
 
 @app.post("/challenges/<int:cid>/join")
+@roles_required("resident")
 def challenge_join(cid):
     uid = current_user()["id"]
     c = q("SELECT * FROM challenges WHERE id=?", (cid,), one=True)
@@ -1641,6 +1987,7 @@ def challenge_join(cid):
 
 
 @app.post("/challenges/<int:cid>/complete")
+@roles_required("resident")
 def challenge_complete(cid):
     uid = current_user()["id"]
     c = q("SELECT * FROM challenges WHERE id=?", (cid,), one=True)
@@ -1686,7 +2033,10 @@ def leaderboard_page():
         "reports_resolved": q("SELECT COUNT(*) n FROM waste_reports WHERE status='Completed'", one=True)["n"],
         "challenges_done": q("SELECT COUNT(*) n FROM user_challenges WHERE completed_at IS NOT NULL", one=True)["n"],
     }
-    return render_template("leaderboard.html", board=board, community=community, levels=LEVELS)
+    today = date.today()
+    days_left = calendar.monthrange(today.year, today.month)[1] - today.day
+    return render_template("leaderboard.html", board=board, community=community, levels=LEVELS,
+                           monthly=monthly_board(), prizes=PRIZES, days_left=days_left)
 
 
 @app.route("/profile", methods=["GET", "POST"])
@@ -1703,26 +2053,167 @@ def profile():
             flash("Enter a valid email address.", "error")
             return redirect(url_for("profile"))
         db = get_db()
-        db.execute("UPDATE users SET name=?, email=?, flat=? WHERE id=?", (name, email, flat, cu["id"]))
+        try:
+            size = max(1, min(20, int(request.form.get("household_size") or 1)))
+        except ValueError:
+            size = cu["household_size"]
+        db.execute("UPDATE users SET name=?, email=?, flat=?, household_size=? WHERE id=?",
+                   (name, email, flat, size, cu["id"]))
         db.commit()
         flash("Profile updated.", "success")
         return redirect(url_for("profile"))
     history = q("SELECT * FROM points_log WHERE user_id=? ORDER BY created_at DESC, id DESC LIMIT 10", (cu["id"],))
     board = leaderboard()
-    me = next(b for b in board if b["id"] == cu["id"])
-    return render_template("profile.html", history=history, me=me, members=len(board), levels=LEVELS)
+    me = next((b for b in board if b["id"] == cu["id"]), {"pts": user_points(cu["id"]), "rank": "–"})
+    return render_template("profile.html", history=history, me=me, members=len(board), levels=LEVELS,
+                           notes=SUBSIDY_NOTES)
 
 
-@app.post("/switch")
-def switch_user():
-    try:
-        uid = int(request.form.get("uid", ""))
-    except ValueError:
+# ----------------------------------------------------------------------------
+# Routes: role chooser, login, register, logout
+# ----------------------------------------------------------------------------
+@app.route("/")
+def welcome():
+    if session.get("uid") and current_user():
         return redirect(url_for("dashboard"))
-    if q("SELECT 1 FROM users WHERE id=?", (uid,), one=True):
-        session["uid"] = uid
-        flash("Switched user.", "success")
-    return redirect(request.referrer or url_for("dashboard"))
+    return render_template("welcome.html")
+
+
+@app.route("/login/<role>", methods=["GET", "POST"])
+def login(role):
+    if role not in ROLES:
+        abort(404)
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        u = q("SELECT * FROM users WHERE lower(email)=? AND role=?", (email, role), one=True)
+        if u and u["password_hash"] and check_password_hash(u["password_hash"], request.form.get("password", "")):
+            session.clear()
+            session["uid"] = u["id"]
+            return redirect(url_for("dashboard"))
+        flash("Invalid email or password for this role.", "error")
+    demo = q("SELECT email FROM users WHERE role=? ORDER BY id LIMIT 1", (role,), one=True)
+    return render_template("login.html", role=role, role_label=ROLES[role],
+                           demo_email=demo["email"] if demo else "", register=False)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        f = request.form
+        name, email, pw = f.get("name", "").strip(), f.get("email", "").strip().lower(), f.get("password", "")
+        try:
+            size = max(1, min(20, int(f.get("household_size", "3"))))
+        except ValueError:
+            size = 3
+        if len(name) < 2 or "@" not in email or len(pw) < 6:
+            flash("Enter your name, a valid email and a password of 6+ characters.", "error")
+        elif q("SELECT 1 FROM users WHERE lower(email)=?", (email,), one=True):
+            flash("That email is already registered.", "error")
+        else:
+            db = get_db()
+            cur = db.execute("INSERT INTO users(name,email,role,flat,color,password_hash,household_size) "
+                             "VALUES(?,?,'resident',?,?,?,?)",
+                             (name, email, f.get("flat", "").strip(), random.choice(COLORS),
+                              generate_password_hash(pw), size))
+            db.commit()
+            session.clear()
+            session["uid"] = cur.lastrowid
+            return redirect(url_for("dashboard"))
+    return render_template("login.html", role="resident", role_label="Citizen", demo_email="", register=True)
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("welcome"))
+
+
+# ----------------------------------------------------------------------------
+# Routes: water / electricity concerns
+# ----------------------------------------------------------------------------
+@app.route("/concerns")
+@roles_required("resident", "authority")
+def concerns_page():
+    cu = current_user()
+    base = "SELECT c.*, u.name uname, u.flat uflat FROM concerns c JOIN users u ON u.id=c.user_id"
+    if cu["role"] == "resident":
+        rows = q(base + " WHERE c.user_id=? ORDER BY c.created_at DESC, c.id DESC", (cu["id"],))
+    else:
+        rows = q(base + " ORDER BY c.created_at DESC, c.id DESC")
+    return render_template("concerns.html", rows=rows, kinds=CONCERN_KINDS, statuses=CONCERN_STATUSES)
+
+
+@app.post("/concerns/new")
+@roles_required("resident")
+def concern_new():
+    kind = request.form.get("kind", "")
+    subject = request.form.get("subject", "").strip()[:100]
+    desc = request.form.get("description", "").strip()[:500]
+    if kind not in CONCERN_KINDS or len(subject) < 3:
+        flash("Choose a type and enter a short subject.", "error")
+        return redirect(url_for("concerns_page"))
+    db = get_db()
+    uid = current_user()["id"]
+    cur = db.execute("INSERT INTO concerns(user_id,kind,subject,description,created_at) VALUES(?,?,?,?,?)",
+                     (uid, kind, subject, desc, now_str()))
+    award(db, uid, POINT_RULES["report_concern"], f"Raised {kind} concern", ref=f"concern:{cur.lastrowid}")
+    db.commit()
+    flash(f"Concern submitted. +{POINT_RULES['report_concern']} points.", "success")
+    return redirect(url_for("concerns_page"))
+
+
+@app.post("/concerns/<int:cid>/status")
+@roles_required("authority")
+def concern_status(cid):
+    status = request.form.get("status")
+    if status not in CONCERN_STATUSES:
+        abort(400)
+    db = get_db()
+    db.execute("UPDATE concerns SET status=? WHERE id=?", (status, cid))
+    db.commit()
+    flash(f"Concern #{cid} marked {status}.", "success")
+    return redirect(url_for("concerns_page"))
+
+
+# ----------------------------------------------------------------------------
+# Routes: 24/48/72h alerts + authority insights, green installs
+# ----------------------------------------------------------------------------
+@app.route("/alerts")
+@roles_required("staff", "authority")
+def alerts():
+    rows = q("""SELECT w.*, u.name uname, s.name sname FROM waste_reports w JOIN users u ON u.id=w.user_id
+                LEFT JOIN users s ON s.id=w.assigned_to WHERE w.status!='Completed' ORDER BY w.created_at""")
+    tiers = {72: [], 48: [], 24: []}
+    for r in rows:
+        a = age_alert(r["created_at"], r["status"])
+        if a:
+            tiers[a["limit"]].append((r, a))
+    extra = {}
+    if current_user()["role"] == "authority":
+        extra = {"forecast": water_forecast(), "solar": solar_candidates(),
+                 "rwh": {"count": q("SELECT COUNT(*) n FROM users WHERE role='resident' AND has_rwh=1", one=True)["n"],
+                         "total": q("SELECT COUNT(*) n FROM users WHERE role='resident'", one=True)["n"]},
+                 "notes": SUBSIDY_NOTES}
+    return render_template("alerts.html", tiers=tiers, **extra)
+
+
+@app.post("/profile/green")
+@roles_required("resident")
+def register_green():
+    item = request.form.get("item")
+    if item == "rwh":
+        col, pts, label = "has_rwh", POINT_RULES["rainwater"], "rainwater harvesting"
+    elif item == "solar":
+        col, pts, label = "has_solar", POINT_RULES["solar"], "rooftop solar"
+    else:
+        abort(400)
+    db = get_db()
+    uid = current_user()["id"]
+    db.execute(f"UPDATE users SET {col}=1 WHERE id=?", (uid,))
+    if award(db, uid, pts, f"Installed {label}", ref=f"green:{item}"):
+        flash(f"Thanks for going green with {label}! +{pts} points.", "success")
+    db.commit()
+    return redirect(url_for("profile"))
 
 
 write_static_files()
